@@ -6,6 +6,9 @@ services:
       ENVIRONMENT: ${ENVIRONMENT:-development}
       DEBUG: ${DEBUG:-false}
       DATABASE_URL: sqlite:////data/task_manager.db
+      # 容器默认按 development 运行；若改成 production，必须同时提供真实的 JWT_SECRET_KEY。
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-me-in-production}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-60}
     ports:
       - "8000:8000"
     volumes:

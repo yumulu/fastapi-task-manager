@@ -1,21 +1,35 @@
 """Shared pytest fixtures.
 
-``client`` talks to the real application. ``error_client`` talks to a small
-probe app that reuses the production exception handlers and deliberately raises
-each error type, so the error contract can be tested without shipping fake
-business routes in the application.
+Two kinds of app are used here:
+
+* ``client`` — the real application, with ``get_db`` overridden to a temporary
+  SQLite file so each test starts from an empty database.
+* ``error_client`` — a probe app that only registers the production exception
+  handlers and deliberately raises errors, so the error contract can be tested
+  without shipping fake routes.
+
+The test schema is built with ``Base.metadata.create_all`` for speed; the
+migrations themselves are verified separately in ``tests/db/test_migrations.py``.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
+import app.models  # noqa: F401  (importing registers every table on Base.metadata)
 from app.core.error_handlers import register_exception_handlers
 from app.core.exceptions import ConflictError, NotFoundError
+from app.core.security import hash_password
+from app.db.base import Base
+from app.db.session import get_db
 from app.main import app as application
+from app.models.user import User, UserRole
 
 
 class _ProbePayload(BaseModel):
@@ -50,11 +64,50 @@ def _build_probe_app() -> FastAPI:
 
 
 @pytest.fixture
-def client() -> Iterator[TestClient]:
-    """HTTP client bound to the real application."""
+def db_engine(tmp_path) -> Iterator[Engine]:
+    """A throwaway SQLite database, isolated per test."""
 
-    with TestClient(application) as test_client:
-        yield test_client
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'test.db'}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, _connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def session_factory(db_engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(bind=db_engine, class_=Session, expire_on_commit=False)
+
+
+@pytest.fixture
+def db_session(session_factory: sessionmaker[Session]) -> Iterator[Session]:
+    with session_factory() as session:
+        yield session
+
+
+@pytest.fixture
+def client(session_factory: sessionmaker[Session]) -> Iterator[TestClient]:
+    """HTTP client bound to the real app, sharing one test database."""
+
+    def override_get_db() -> Iterator[Session]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(application) as test_client:
+            yield test_client
+    finally:
+        application.dependency_overrides.clear()
 
 
 @pytest.fixture
@@ -67,3 +120,24 @@ def error_client() -> Iterator[TestClient]:
 
     with TestClient(_build_probe_app(), raise_server_exceptions=False) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def make_user(session_factory: sessionmaker[Session]) -> Callable[..., User]:
+    """Factory that inserts a user directly, bypassing the API."""
+
+    def _make(
+        email: str = "user@example.com",
+        password: str = "password123",
+        role: UserRole = UserRole.USER,
+    ) -> User:
+        with session_factory() as session:
+            user = User(
+                email=email, password_hash=hash_password(password), role=role
+            )
+            session.add(user)
+            session.commit()
+            session.refresh(user)
+            return user
+
+    return _make
