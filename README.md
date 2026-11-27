@@ -1,6 +1,6 @@
 # FastAPI Task Manager
 
-一个用于学习后端工程实践的 FastAPI 任务管理系统。当前处于**审计日志阶段**：注册、JWT 登录、`/users/me`、管理员 CLI、任务 CRUD（分页筛选排序、软删除与恢复）与审计日志查询均已可用。
+一个用于学习后端工程实践的 FastAPI 任务管理系统。六个阶段已全部完成：注册、JWT 登录、`/users/me`、管理员 CLI、任务 CRUD（分页筛选排序、软删除与恢复）、审计日志查询，以及 119 项测试（语句覆盖 99.9%、分支覆盖 97.8%）。
 
 ## 当前可用能力
 
@@ -20,7 +20,7 @@
 - `GET /audit-logs` 管理员分页查询，可按动作、对象、操作者筛选
 - SQLite 外键约束自动启用
 - 非 root 用户运行的 Docker 镜像与 SQLite 持久化卷
-- 健康检查、错误契约、认证与权限、任务 CRUD 与查询、审计写入与回滚、SQLite 外键、ORM 默认值/关系、迁移升级与回滚测试
+- 119 项测试、覆盖率门槛 `fail_under = 95`，覆盖错误契约、认证与权限、任务 CRUD 与查询、审计写入与回滚、CLI 交互、会话释放、SQLite 外键、ORM 关系与迁移升级/回滚
 
 ## 设计决策
 
@@ -462,10 +462,29 @@ pytest --lf                             # 只重跑上次失败的用例
 ### 覆盖率
 
 ```bash
-pytest --cov=app --cov-report=term-missing
+pytest --cov --cov-report=term-missing          # 终端表格
+pytest --cov --cov-report=html                  # 生成 htmlcov/index.html，逐行看
 ```
 
+配置在 `.coveragerc`：只统计 `app/`、开启**分支覆盖**、`skip_covered` 只显示有缺口的文件。
 `term-missing` 会列出没被覆盖到的具体行号，比只看百分比有用。
+
+当前数字：**语句覆盖 99.9%（700 条语句缺 1 条），分支覆盖 97.8%（92 条分支缺 2 条），合计 99.6%**。
+`.coveragerc` 里设了 `fail_under = 95`，覆盖率掉到 95% 以下时 `pytest --cov` 会直接失败，
+这条门槛是给以后加功能时用的——新增代码不该靠"还没写测试"混进主干。
+
+**为什么不追到 100%**：剩下的不是漏测，是跑不到：
+
+| 位置 | 为什么覆盖不到 |
+| --- | --- |
+| `app/cli.py` 的 `return 1` | `add_subparsers(required=True)` 已保证必有子命令，这一行是防御性兜底 |
+| `app/db/session.py` 的 `if ... == "sqlite"` 假分支 | 测试环境全部是 SQLite，换成 PostgreSQL 才会走另一支 |
+
+`if __name__ == "__main__"` 这个守卫没有靠覆盖率蒙过去：`test_module_entrypoint_help_exits_zero`
+用 `runpy` 以 `__main__` 身份真实执行了一遍 `python -m app.cli --help`，所以 `app/cli.py` 只差 1 行。
+
+为了把百分比凑到 100% 而写"断言 `True is True`"式的测试，比留下两处未覆盖更糟——面试时被问"这里为什么没覆盖"，
+能答出"这是不可达的防御分支"才是加分项。
 
 ### 跑测试前需要知道的四件事
 
@@ -473,7 +492,7 @@ pytest --cov=app --cov-report=term-missing
 2. **不需要手动迁移数据库**。每个测试用 `tmp_path` 下的独立 SQLite 文件，用 `Base.metadata.create_all`
    建结构，跑完即弃，不会污染你的 `task_manager.db`。
 3. **不需要设置环境变量**。`pytest.ini` 里 `pythonpath = .` 解决了导入路径；配置走 `Settings` 默认值。
-4. **当前共 108 项，约 20 秒**。出现一条 `anyio.abc.BlockingPortal` 的 DeprecationWarning，来自 Starlette
+4. **当前共 119 项，约 24 秒**。出现一条 `anyio.abc.BlockingPortal` 的 DeprecationWarning，来自 Starlette
    内部，与本项目代码无关。
 
 ### 怎么读结果
@@ -481,7 +500,7 @@ pytest --cov=app --cov-report=term-missing
 ```text
 tests/api/test_audit_logs.py ....................        [ 60%]
 tests/unit/test_security.py .....................        [100%]
-108 passed, 1 warning in 19.62s
+119 passed, 1 warning in 24.10s
 ```
 
 失败时会给出三样东西：失败的断言表达式、左侧的实际值和右侧的期望值、以及一段请求/响应上下文。
@@ -497,21 +516,22 @@ pytest -s                                         # 不捕获输出，print 能�
 
 ### 测试覆盖了什么
 
-当前 **108 项**测试，按职责分文件：
+当前 **119 项**测试，按职责分文件：
 
 | 文件 | 覆盖内容 |
 | --- | --- |
 | `tests/api/test_health.py` | 健康检查 |
-| `tests/api/test_errors.py` | 统一错误响应：业务异常 / 422 / 404 / 405 / 500 不泄露内部信息 |
-| `tests/api/test_auth.py` | 注册与邮箱规范化、重复邮箱 409、短密码 422、`role` 被忽略、登录失败文案一致、`/users/me` 的 401 分支 |
+| `tests/api/test_errors.py` | 统一错误响应：业务异常 / 422 / 405 / 未知路由 / 未捕获异常不泄露内部信息、5xx 业务异常要进日志但响应仍走契约、`detail` 非字符串时移到 `details` |
+| `tests/api/test_auth.py` | 注册与邮箱规范化、重复邮箱 409、短密码 422、`role` 被忽略、登录失败文案一致、`/users/me` 的 401 分支（含过期/篡改/非数字 `sub`） |
 | `tests/api/test_tasks.py` | 任务 CRUD、标题 trim、空描述归一为 `null`、`owner_id` 不可伪造、部分更新、空 body 400、`null` 标题 400、软删除幂等、409 与恢复 |
 | `tests/api/test_task_queries.py` | 分页 `total`/`pages`、越界页、筛选、关键字（含 `%`/`_` 字面匹配）、三种视图、排序方向、无期限任务排最后 |
 | `tests/api/test_permissions.py` | 他人任务的四个动词一律 404、列表按归属隔离（回收站视图也一样）、管理员可读改删任意任务 |
 | `tests/api/test_audit_logs.py` | 六类动作各留一条日志、`PATCH` 记录前后值、同值不改不记、重复删除不重复记、拒绝的请求不留日志、日志失败则业务回滚、响应体不含密码、普通用户 403 / 未认证 401、`entity_id` 必须配 `entity_type`、分页与筛选 |
+| `tests/unit/test_audit_service.py` | `record()` 不自己 commit（未提交前对其他 session 不可见）、枚举与时间戳在 JSON 列里被压平 |
 | `tests/unit/test_security.py` | 哈希非明文、加盐随机、过期/伪造/错误类型令牌被拒 |
-| `tests/unit/test_cli.py` | 管理员 CLI 创建、提升、重复执行 |
+| `tests/unit/test_cli.py` | 管理员创建/提升/重复执行幂等、交互式输密码、两次密码不一致则中止、`python -m app.cli` 入口可执行 |
 | `tests/unit/test_config.py` | 非 development 环境拒绝默认密钥 |
-| `tests/db/*` | SQLite 外键、ORM 默认值/关系/JSON、Alembic 升级与回滚 |
+| `tests/db/*` | SQLite 外键、`get_db` 在正常结束与请求中断时都释放 session、ORM 默认值/关系/JSON、Alembic 升级与回滚 |
 
 ### `tests/conftest.py` 的关键夹具
 
@@ -602,4 +622,16 @@ Compose 会将容器内数据库地址固定为 `sqlite:////data/task_manager.db
 3. ~~用户注册、JWT 登录与权限依赖~~（已完成）
 4. ~~任务 CRUD、查询和软删除~~（已完成）
 5. ~~审计日志：关键操作留痕，管理员可查询~~（已完成）
-6. 核心测试补齐与最终交付整理
+6. ~~核心测试补齐与最终交付整理~~（已完成：119 项测试、合计覆盖率 99.6%）
+
+## 如果继续做下去
+
+这个项目的定位是"能独立跑通、能讲清取舍"的求职项目，所以刻意停在功能闭环，没有堆技术栈。
+真要继续，按"能带来新讨论点"的顺序：
+
+1. **用 PostgreSQL 替换 SQLite**：`DATABASE_URL` 一处切换即可，届时 `app/db/session.py` 里那条未覆盖的分支也会被真实使用。
+   顺带能讲清并发写、`JSONB` 与索引差异。
+2. **Refresh Token + 令牌吊销**：现在只有 Access Token，有效期到就重新登录；要做登出/踢人就需要一张令牌表或黑名单。
+3. **按角色收窄任务可见范围**：现在管理员能看所有任务，真实业务往往按团队/项目隔离，这会引出数据权限模型。
+4. **异步化**：同步 SQLAlchemy 在 SQLite 上完全够用，但接口一多就会碰到连接池瓶颈，那时再换 async 才有说服力。
+5. **CI**：GitHub Actions 跑 `pytest --cov`（`fail_under` 已就位）+ `alembic check`，防止提交把表结构改漂。

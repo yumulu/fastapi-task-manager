@@ -156,6 +156,20 @@ def test_me_rejects_malformed_token(client: TestClient) -> None:
     assert response.status_code == 401
 
 
+def test_me_rejects_token_with_non_numeric_subject(client: TestClient) -> None:
+    # ``decode_access_token`` only checks that ``sub`` exists, so a correctly
+    # signed token can still carry a subject that is not a user id. That must
+    # be a clean 401, not an int() crash surfacing as 500.
+    token, _ = create_access_token("not-a-user-id")
+
+    response = client.get(ME_URL, headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == 401
+    assert response.json()["code"] == "UNAUTHORIZED"
+    # Clients need the scheme to know how to retry.
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
 def test_me_rejects_expired_token(client: TestClient) -> None:
     user_id = register(client).json()["id"]
     expired, _ = create_access_token(user_id, expires_delta=timedelta(seconds=-1))

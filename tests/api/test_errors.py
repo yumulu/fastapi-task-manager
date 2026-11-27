@@ -1,3 +1,5 @@
+import logging
+
 from fastapi.testclient import TestClient
 
 from app.schemas.common import ErrorResponse, ValidationErrorDetail
@@ -88,3 +90,33 @@ def test_unexpected_exception_returns_opaque_500(error_client: TestClient) -> No
     # No traceback, file path, SQL or secret may leak into the response.
     for leaked in ("hunter2", "secret.db", "Traceback", "RuntimeError"):
         assert leaked not in response.text
+
+
+def test_server_side_app_error_is_logged_but_still_structured(
+    error_client: TestClient, caplog
+) -> None:
+    with caplog.at_level(logging.ERROR, logger="app.core.error_handlers"):
+        response = error_client.get("/boom/app-5xx")
+
+    assert response.status_code == 503
+    body = ErrorResponse.model_validate(response.json())
+    assert body.code == "STORAGE_UNAVAILABLE"
+    assert body.details == {"retry_after": 30}
+
+    # A 5xx AppError means a dependency broke, so it must reach the logs even
+    # though the caller only receives the agreed contract.
+    assert "Application error on GET /boom/app-5xx" in caplog.text
+    assert "upstream storage unavailable" in caplog.text
+
+
+def test_http_exception_with_structured_detail_moves_it_to_details(
+    error_client: TestClient,
+) -> None:
+    response = error_client.get("/boom/http-detail")
+
+    assert response.status_code == 404
+    body = response.json()
+    # ``message`` stays a readable string; the dict is exposed as ``details``
+    # so clients never receive a JSON object where a string was promised.
+    assert body["message"] == "Resource not found"
+    assert body["details"] == {"reason": "gateway"}

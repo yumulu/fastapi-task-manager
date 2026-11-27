@@ -1,0 +1,15 @@
+[run]
+source = app
+branch = True
+
+[report]
+# Branch coverage catches conditions that are only ever exercised one way,
+# which is where most of the remaining risk in service-layer code lives.
+show_missing = True
+skip_covered = True
+# Leave room for the few lines that cannot run under a SQLite test setup
+# (the ``__main__`` guard, the non-SQLite engine branch); see README.
+fail_under = 95
+
+[html]
+directory = htmlcov

@@ -15,7 +15,7 @@ migrations themselves are verified separately in ``tests/db/test_migrations.py``
 from collections.abc import Callable, Iterator
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import create_engine, event
@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import app.models  # noqa: F401  (importing registers every table on Base.metadata)
 from app.core.error_handlers import register_exception_handlers
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import AppError, ConflictError, NotFoundError
 from app.core.security import hash_password
 from app.db.base import Base
 from app.db.session import get_db
@@ -59,6 +59,22 @@ def _build_probe_app() -> FastAPI:
     def raise_unexpected() -> None:
         # Contains values that must never reach the client.
         raise RuntimeError("database is locked: sqlite:////data/secret.db password=hunter2")
+
+    @probe.get("/boom/app-5xx")
+    def raise_server_side_app_error() -> None:
+        # A 5xx AppError means a dependency or our own code failed. It is
+        # client-visible and structured, but must still be logged as an error.
+        raise AppError(
+            "upstream storage unavailable",
+            code="STORAGE_UNAVAILABLE",
+            status_code=503,
+            details={"retry_after": 30},
+        )
+
+    @probe.get("/boom/http-detail")
+    def raise_http_exception_with_structured_detail() -> None:
+        # Framework-raised errors do not always carry a string detail.
+        raise HTTPException(status_code=404, detail={"reason": "gateway"})
 
     return probe
 
