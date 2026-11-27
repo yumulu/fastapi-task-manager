@@ -1,0 +1,26 @@
+services:
+  app:
+    build: .
+    environment:
+      APP_NAME: ${APP_NAME:-FastAPI Task Manager}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DEBUG: ${DEBUG:-false}
+      DATABASE_URL: sqlite:////data/task_manager.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - task_manager_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  task_manager_data:
