@@ -1,6 +1,6 @@
 # FastAPI Task Manager
 
-一个用于学习后端工程实践的 FastAPI 任务管理系统。当前处于**统一异常处理阶段**：数据库结构和错误响应契约已准备完成，但尚未实现注册登录、任务或审计业务接口。
+一个用于学习后端工程实践的 FastAPI 任务管理系统。当前处于**任务模块阶段**：注册、JWT 登录、`/users/me`、管理员 CLI、任务 CRUD（分页筛选排序、软删除与恢复）均已可用，审计日志接口尚未实现。
 
 ## 当前可用能力
 
@@ -11,9 +11,14 @@
 - `users`、`tasks`、`audit_logs` 三张表的类型化模型
 - 首次 Alembic 迁移：升级创建表、回滚删除表
 - 统一异常处理：业务异常、422 参数校验、404/405、未知异常共用一套响应结构
+- 注册、OAuth2 密码登录、JWT 校验与 `GET /users/me`
+- Argon2id 密码哈希；管理员只能通过 CLI 创建或提升
+- 任务 CRUD，按状态/优先级/关键字筛选，按创建时间/更新时间/截止时间排序
+- 基于 `deleted_at` 的软删除：回收站视图、恢复、重复删除幂等
+- 归属校验：普通用户只能操作自己的任务，管理员可操作全部
 - SQLite 外键约束自动启用
 - 非 root 用户运行的 Docker 镜像与 SQLite 持久化卷
-- 健康检查、错误契约、SQLite 外键、ORM 默认值/关系、迁移升级与回滚测试
+- 健康检查、错误契约、认证与权限、任务 CRUD 与查询、SQLite 外键、ORM 默认值/关系、迁移升级与回滚测试
 
 ## 设计决策
 
@@ -32,6 +37,18 @@
 ### 只对任务使用软删除
 
 `tasks.deleted_at` 为空表示有效，非空表示进入回收状态；任务不物理删除，后续可以恢复。`users` 不软删除，因为当前阶段没有账号注销功能，避免引入未使用的复杂度。
+
+软删除的状态规则集中写在 `task_service` 里，三条容易分歧的地方都做了明确选择：
+
+| 场景 | 行为 | 理由 |
+| --- | --- | --- |
+| 重复 `DELETE` | 仍返回 204，且不重写 `deleted_at` | 幂等：网络重试不该报错，也不该改动原始删除时间 |
+| 对已删除任务 `PATCH` | 409 `ConflictError` | 编辑一个"已删除"的对象没有明确语义，先恢复再改更清楚 |
+| 读取已删除任务详情 | 200，`deleted_at` 非空 | 回收站视图里能列出来的条目，就应该能点开，否则列表与详情自相矛盾 |
+
+### 用 `deleted_at` 而不是 `is_deleted` 布尔列
+
+时间戳同时编码了两个信息：**是否删除**和**什么时候删除的**。布尔列要回答"三天前删了什么"就得再加一列，而时间戳一个字段就够；同时 `WHERE deleted_at IS NULL` 能直接命中 `(owner_id, deleted_at, created_at)` 复合索引。
 
 ### 审计日志按只追加设计
 
@@ -81,6 +98,99 @@ Service 层只抛 `AppError` 及其子类（`NotFoundError`、`ConflictError` �
 
 资源不存在用 404；已登录但权限不足用 403；**他人资源一律返回 404**。最后一条避免普通用户通过状态码差异探测某个任务是否存在。
 
+### 密码只存 Argon2id 哈希
+
+`pwdlib` 的 `PasswordHash.recommended()` 使用 Argon2id，哈希串自带盐和参数，因此后续提高计算成本不会让旧密码失效。`UserRead` 不声明 `password_hash` 字段，序列化层面就没有泄漏路径。哈希损坏时 `verify_password` 返回 `False` 而不是抛异常，避免一行坏数据让登录接口 500。
+
+### JWT 只做身份证明，权限每次查库
+
+令牌里只有 `sub`（用户 ID）、`iat`、`exp`、`type`，**不包含角色**。每次请求由 `get_current_user` 从数据库读取角色，这样把管理员降级后立即生效，而不是等到令牌过期。`decode_access_token` 显式传入算法列表并要求 `exp/iat/sub` 三个声明，阻断 `alg: none` 与算法混淆攻击。
+
+### 只发 Access Token
+
+不实现 Refresh Token：当前没有前端和长时间会话需求，多一套刷新与撤销逻辑只会增加未验证的复杂度。令牌 60 分钟过期，读取 `ACCESS_TOKEN_EXPIRE_MINUTES` 可调。
+
+### 登录失败不区分原因
+
+邮箱不存在和密码错误返回同一条 `Incorrect email or password`，且都带 `WWW-Authenticate: Bearer`，避免接口被用来枚举已注册邮箱。
+
+### 角色只能由 CLI 授予
+
+注册请求的 `role` 字段会被忽略（schema 里没有该字段），接口层没有任何提升角色的入口。管理员通过 `python -m app.cli create-admin` 创建或提升；已存在的账号会被提升为 `admin`，密码仅在显式传入时重置。
+
+### 非开发环境必须配置密钥
+
+`JWT_SECRET_KEY` 默认值是 `change-me-in-production`。当 `ENVIRONMENT` 不是 `development` 且仍在使用默认值时，`Settings` 校验直接失败，进程起不来——与其带着公开密钥上线，不如启动就报错。
+
+### PATCH 区分"没传"和"传了 null"
+
+`TaskUpdate` 每个字段都可省略，一律用 `model_dump(exclude_unset=True)` 取出**客户端真正发过的字段**，因此：
+
+- 省略 `description` → 保持原值；
+- `{"description": null}` → 清空；
+- `{"title": null}` → 400，因为 `title` 是 NOT NULL 列，清空它属于客户端 bug，不该变成 SQLite 的 IntegrityError（500）；
+- `{}` → 400 `No fields to update`，空更新几乎总是客户端拼错了请求体，静默成功会掩盖问题。
+
+### 关键字搜索转义 LIKE 通配符
+
+`keyword` 参数走 `title ILIKE '%<keyword>%'`。如果直接拼接，用户输入 `%` 会匹配全部任务、输入 `a_c` 会匹配 `abc`——这不是 SQL 注入（SQLAlchemy 仍然参数化绑定），但行为是错的。`_escape_like()` 会把 `\`、`%`、`_` 转义并配合 `escape="\\"`，让搜索框按字面意思工作，并有测试覆盖。
+
+### 分页的总数用独立 count
+
+`total` 来自 `SELECT count(*)` 而不是 `len(items)`：一页只有 `size` 行，用结果长度当总数会直接把"共多少页"算错。`size` 上限 100、`page` 最小 1 由 `Query(ge=..., le=...)` 在进入业务前挡住，越界返回 422。`pages` 由服务端统一计算，空结果是 0 页而不是 1 页。
+
+### 排序用白名单，并保证顺序稳定
+
+`?sort=` 的值通过 `SORT_COLUMNS` 字典映射到真实列，参数永远没法直接进入 `order_by`。每个排序都会追加主键作为**次级排序键**——时间戳相同（测试和批量插入时很常见）时，没有次级键会导致翻页出现重复或漏项。
+
+截止时间排序额外把 `due_date IS NULL` 放在第一排序位，让"没有期限"的任务在升降序里都排在最后：把 NULL 当成最早时间会得到反直觉的结果。
+
+### 归属校验放在服务层，他人资源返回 404
+
+`get_task_for_user()` 同时完成"存在性 + 可见性"判断，四个写接口和详情接口都复用它，避免某个路由漏写校验。不可见的任务一律 404 而不是 403——403 会告诉探测者"这个 ID 确实存在"。列表接口的 `owner_id` 过滤同样在服务层完成，路由无法遗忘。
+
+## 接口一览
+
+| 方法与路径 | 权限 | 说明 |
+| --- | --- | --- |
+| `GET /health` | 公开 | 存活检查，不访问数据库 |
+| `POST /api/v1/auth/register` | 公开 | 注册；成功 201；邮箱重复 409；`role` 恒为 `user` |
+| `POST /api/v1/auth/login` | 公开 | OAuth2 密码登录，`username` 填邮箱，返回 `access_token` |
+| `GET /api/v1/users/me` | 登录用户 | 返回当前账号，不含密码哈希 |
+| `POST /api/v1/tasks` | 登录用户 | 创建任务；201；`owner_id` 取自令牌 |
+| `GET /api/v1/tasks` | 登录用户 | 分页列表；普通用户只见自己的，管理员见全部 |
+| `GET /api/v1/tasks/{id}` | 所有者/管理员 | 任务详情；软删除的任务也返回，带 `deleted_at` |
+| `PATCH /api/v1/tasks/{id}` | 所有者/管理员 | 部分更新；已删除任务 409；空 body 400 |
+| `DELETE /api/v1/tasks/{id}` | 所有者/管理员 | 软删除；204；重复调用仍 204 |
+| `POST /api/v1/tasks/{id}/restore` | 所有者/管理员 | 恢复；未删除任务 409 |
+
+`/tasks` 列表查询参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `page` | `1` | 页码，最小 1 |
+| `size` | `20` | 每页数量，1–100，超过返回 422 |
+| `status` | 不限 | `todo` / `in_progress` / `done` |
+| `priority` | 不限 | `low` / `medium` / `high` |
+| `keyword` | 不限 | 匹配标题，忽略大小写，`%`、`_` 按字面处理 |
+| `view` | `active` | `active` 未删除 / `trashed` 回收站 / `all` 全部 |
+| `sort` | `created_at` | `created_at` / `updated_at` / `due_date` |
+| `order` | `desc` | `asc` / `desc` |
+
+响应统一为分页信封，空结果是 `pages: 0`：
+
+```json
+{"items": [], "total": 0, "page": 1, "size": 20, "pages": 0}
+```
+
+`/auth/register` 请求体：
+
+```json
+{"email": "alice@example.com", "password": "password123"}
+```
+
+密码长度 8–128。`/auth/login` 使用 `application/x-www-form-urlencoded` 而非 JSON，这是 OAuth2 密码流的规定，也让 Swagger 的 Authorize 按钮开箱可用。
+
 ## 错误响应契约
 
 所有非 2xx 响应都是同一结构：
@@ -120,43 +230,265 @@ Service 层只抛 `AppError` 及其子类（`NotFoundError`、`ConflictError` �
 
 ## 数据库结构
 
-## 数据库结构
-
 | 表 | 核心字段 | 约束与用途 |
 | --- | --- | --- |
 | `users` | `email`、`password_hash`、`role`、时间戳 | 邮箱唯一；角色限定 `user/admin`；密码哈希不会出现在响应中 |
 | `tasks` | `owner_id`、`title`、`description`、`status`、`priority`、`due_date`、`deleted_at`、时间戳 | 属于用户；状态/优先级受 CHECK 约束；`deleted_at` 实现软删除 |
 | `audit_logs` | `actor_user_id`、`action`、`entity_type`、`entity_id`、`details`、`created_at` | 记录谁对哪个对象做了什么；只允许追加和查询 |
 
-## 本地运行
+## 本地运行（逐步）
 
-推荐 Python 3.12；依赖也会在后续提交中持续进行实际安装验证。
+以下命令都在项目根目录 `fastapi-task-manager/` 下执行。项目支持 Python 3.12，本机实际使用 3.13 也验证通过。
+
+### 第 1 步：准备虚拟环境
+
+首次运行才需要创建；`.venv/` 已存在就跳过创建、直接激活。
 
 ```bash
 python -m venv .venv
+```
+
+激活（两种 shell 写法不同，选你正在用的那个）：
+
+```bash
+# Git Bash / macOS / Linux
 source .venv/Scripts/activate
-# macOS/Linux 使用：source .venv/bin/activate
+
+# Windows PowerShell（注意是 .\ 开头）
+.\.venv\Scripts\Activate.ps1
+```
+
+激活成功的标志是命令行提示符前出现 `(.venv)`。如果 PowerShell 报“禁止运行脚本”，执行一次
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` 后重开终端。
+
+### 第 2 步：安装依赖
+
+```bash
 python -m pip install -r requirements-dev.txt
+```
+
+`requirements-dev.txt` 已经包含运行依赖（通过 `-r requirements.txt` 引用）加 pytest 等测试工具。
+判断是否装好：
+
+```bash
+python -c "import fastapi, sqlalchemy, jwt, pwdlib, pytest; print('deps ok')"
+```
+
+### 第 3 步：准备配置
+
+```bash
 cp .env.example .env
-alembic upgrade head
+```
+
+不建 `.env` 也能跑：默认值就是 `development` + 本地 SQLite + 占位密钥。但 `.env` 更方便改端口、
+数据库路径和令牌有效期。**唯一必须改的情况**是准备以 `ENVIRONMENT=production` 运行——此时占位密钥
+会让进程直接启动失败，这是故意的。
+
+### 第 4 步：建表（迁移）
+
+```bash
+alembic upgrade head     # 执行所有未应用的迁移
+alembic current          # 应显示 22a9aa0b058c (head)
+```
+
+说明：
+
+- 表结构只由 Alembic 管理，应用启动时不会自动建表；**跳过这步会得到 `no such table: users`**。
+- `alembic current` 没有输出，说明连的是另一个数据库文件——注意 `.env` 里的 `DATABASE_URL` 是相对路径，
+  相对的是你执行命令时所在的目录。
+- 回滚用 `alembic downgrade base`，会删掉三张表，仅在本地实验时用。
+
+### 第 5 步：启动服务
+
+```bash
 uvicorn app.main:app --reload
 ```
 
-访问：
-
-- 健康检查：`http://localhost:8000/health`
-- OpenAPI 文档：`http://localhost:8000/docs`
-
-## 测试
+默认监听 `http://127.0.0.1:8000`。**注意端口冲突**：如果 Docker 容器正在运行，8000 已被它占用，
+此时要么先 `docker compose down`，要么换端口：
 
 ```bash
-pytest
+uvicorn app.main:app --reload --port 8001
+```
+
+启动日志出现 `Application startup complete.` 即成功，改代码后 `--reload` 会自动重启。
+
+> **Windows 上的一个坑（用 8000 时必看）**
+>
+> Docker Desktop 把容器端口发布在 `0.0.0.0:8000`（并额外转发 `[::1]:8000`）。在 Windows 上，
+> uvicorn 绑定 `127.0.0.1:8000` **不会**因此报 `10048`，两个进程会同时"成功"监听，日志一切正常：
+>
+> | 你访问的地址 | 实际响应者 |
+> | --- | --- |
+> | `http://127.0.0.1:8000` | 你的 uvicorn（本地代码、本地 `task_manager.db`） |
+> | `http://localhost:8000`（浏览器默认解析到 `::1`） | **Docker 容器**（容器内 `/data/task_manager.db`） |
+>
+> 表现为"刚注册的账号查不到了"或"改了代码没生效"。判断方法：请求后看容器日志有没有这条记录——
+>
+> ```bash
+> docker compose logs --tail 5 app
+> ```
+>
+> 要排除干扰：**本地开发统一用 8001**，或先 `docker compose down` 再用 8000。
+> 只在浏览器里检查本地服务时，用 `127.0.0.1` 而不是 `localhost` 也能避开歧义。
+
+### 第 6 步：确认能访问
+
+| 地址（端口换成你实际启动的那个） | 期望结果 |
+| --- | --- |
+| `http://127.0.0.1:8001/health` | `{"status":"ok"}` |
+| `http://127.0.0.1:8001/docs` | Swagger UI，能看到 system / auth / users 三组接口 |
+
+命令行验证也可以：
+
+```bash
+curl http://127.0.0.1:8001/health
+curl -i http://127.0.0.1:8001/api/v1/users/me      # 无令牌，应返回 401 和统一错误体
+```
+
+用 `127.0.0.1` 而不是 `localhost`，是为了明确指向本地进程，避免被 Docker 容器抢先响应。
+
+### 第 7 步：在 Swagger 里走通认证
+
+打开 `/docs` 后按顺序操作，这就是截图里的那个页面：
+
+1. 展开 **auth → POST /api/v1/auth/register**，点 **Try it out**，把请求体改成：
+
+   ```json
+   {"email": "alice@example.com", "password": "password123"}
+   ```
+
+   点 **Execute**，期望 `201`，响应里 `role` 是 `user`，且**没有** `password_hash` 字段。
+   再执行一次会得到 `409 CONFLICT`，说明唯一约束生效。
+
+2. 展开 **auth → POST /api/v1/auth/login**，点 **Try it out**，填 `username` = 邮箱、
+   `password` = 密码。注意这个接口收的是表单而不是 JSON，Swagger 已经按表单渲染好了。
+   点 **Execute**，`200` 响应里有 `access_token`。
+
+3. 点右上角 **Authorize**。这里显示的是 OAuth2 密码流表单（`tokenUrl` 指向 `/api/v1/auth/login`），
+   直接填 `username` = 邮箱、`password` = 密码，点 **Authorize**。Swagger 会替你去调登录接口并把拿到的
+   `access_token` 自动加到后续请求头里，**不需要手动粘贴令牌**。
+
+4. 展开 **users → GET /api/v1/users/me**，直接 **Execute**，期望 `200` 并返回你自己的账号。
+   点 **Authorize → Logout** 再执行，会变成 `401`。
+
+### 第 8 步：创建管理员
+
+```bash
+python -m app.cli create-admin --email admin@example.com
+```
+
+会提示输入两次密码（不回显，长度至少 8 位）。这是唯一能获得 `admin` 角色的方式——注册接口的
+`role` 字段会被忽略。已存在的账号会被提升为 `admin`；只有显式加 `--password` 才会重置密码。
+
+想跳过交互（例如在脚本里）：
+
+```bash
+python -m app.cli create-admin --email admin@example.com --password 'change-me-123'
+```
+
+缺点是密码会留在 shell 历史里，本地临时用可以。
+
+### 第 9 步：停止服务
+
+`Ctrl + C` 停止 uvicorn。本地 SQLite 文件 `task_manager.db` 会保留，想重来就删掉它再执行一次
+`alembic upgrade head`。
+
+## 测试（逐步）
+
+### 基本用法
+
+```bash
+pytest                                  # 跑全部（pytest.ini 已配置 testpaths=tests、-q）
+pytest -v                               # 显示每个用例名称
+pytest tests/api/test_auth.py           # 只跑某个文件
+pytest tests/api/test_auth.py::test_login_rejects_wrong_password   # 只跑某个用例
+pytest -k "login or me"                 # 按名称关键字筛选
+pytest -x                               # 第一个失败就停
+pytest --lf                             # 只重跑上次失败的用例
+```
+
+### 覆盖率
+
+```bash
 pytest --cov=app --cov-report=term-missing
 ```
 
-当前 11 项测试覆盖健康检查、统一错误响应（业务异常 / 422 / 404 / 405 / 500 不泄露内部信息）、SQLite 外键启用、ORM 默认值/关系/JSON，以及 Alembic 升级与回滚。迁移测试使用临时数据库，不会污染本地开发数据。每个后续业务阶段会同步增加对应测试，而不是最后统一补测。
+`term-missing` 会列出没被覆盖到的具体行号，比只看百分比有用。
 
-`tests/conftest.py` 提供两个夹具：`client` 连接真实应用，`error_client` 连接一个只注册了生产异常处理器、并刻意抛出各类错误的探针应用。这样错误契约可以独立测试，不必为了测试在生产路由里留下假接口。
+### 跑测试前需要知道的四件事
+
+1. **不需要先启动服务**。测试用 `TestClient` 直接在进程内调用应用，不占用端口，也不访问 8000。
+2. **不需要手动迁移数据库**。每个测试用 `tmp_path` 下的独立 SQLite 文件，用 `Base.metadata.create_all`
+   建结构，跑完即弃，不会污染你的 `task_manager.db`。
+3. **不需要设置环境变量**。`pytest.ini` 里 `pythonpath = .` 解决了导入路径；配置走 `Settings` 默认值。
+4. **当前共 88 项，约 16 秒**。出现一条 `anyio.abc.BlockingPortal` 的 DeprecationWarning，来自 Starlette
+   内部，与本项目代码无关。
+
+### 怎么读结果
+
+```text
+tests/api/test_auth.py ...................        [ 39%]
+tests/unit/test_security.py .........             [100%]
+88 passed, 1 warning in 15.78s
+```
+
+失败时会给出三样东西：失败的断言表达式、左侧的实际值和右侧的期望值、以及一段请求/响应上下文。
+定位顺序建议：先看断言行 → 再判断是代码问题还是测试期望写错了 → 最后才怀疑夹具。
+
+常用调试手段：
+
+```bash
+pytest tests/api/test_auth.py -vv                 # 更详细，展示完整断言差异
+pytest --showlocals                               # 失败时打印局部变量
+pytest -s                                         # 不捕获输出，print 能直接看到
+```
+
+### 测试覆盖了什么
+
+当前 **88 项**测试，按职责分文件：
+
+| 文件 | 覆盖内容 |
+| --- | --- |
+| `tests/api/test_health.py` | 健康检查 |
+| `tests/api/test_errors.py` | 统一错误响应：业务异常 / 422 / 404 / 405 / 500 不泄露内部信息 |
+| `tests/api/test_auth.py` | 注册与邮箱规范化、重复邮箱 409、短密码 422、`role` 被忽略、登录失败文案一致、`/users/me` 的 401 分支 |
+| `tests/api/test_tasks.py` | 任务 CRUD、标题 trim、空描述归一为 `null`、`owner_id` 不可伪造、部分更新、空 body 400、`null` 标题 400、软删除幂等、409 与恢复 |
+| `tests/api/test_task_queries.py` | 分页 `total`/`pages`、越界页、筛选、关键字（含 `%`/`_` 字面匹配）、三种视图、排序方向、无期限任务排最后 |
+| `tests/api/test_permissions.py` | 他人任务的四个动词一律 404、列表按归属隔离（回收站视图也一样）、管理员可读改删任意任务 |
+| `tests/unit/test_security.py` | 哈希非明文、加盐随机、过期/伪造/错误类型令牌被拒 |
+| `tests/unit/test_cli.py` | 管理员 CLI 创建、提升、重复执行 |
+| `tests/unit/test_config.py` | 非 development 环境拒绝默认密钥 |
+| `tests/db/*` | SQLite 外键、ORM 默认值/关系/JSON、Alembic 升级与回滚 |
+
+### `tests/conftest.py` 的关键夹具
+
+| 夹具 | 作用 |
+| --- | --- |
+| `client` | 真实应用 + 覆盖 `get_db` 到临时 SQLite 文件，每个测试独立数据库 |
+| `error_client` | 只注册生产异常处理器、并刻意抛错的探针应用，用于验证错误契约 |
+| `db_session` / `session_factory` | 直接访问测试库，验证服务层与 CLI |
+| `make_user` | 直接插入用户，跳过注册流程 |
+
+测试库结构用 `Base.metadata.create_all` 建立以换取速度；迁移本身由 `tests/db/test_migrations.py`
+单独验证升级与回滚，两者互补。
+
+任务相关测试共用 `tests/api/helpers.py` 里的 `register_and_bearer()`、`bearer()`、`create_task()`，
+避免每个文件重复实现"注册 → 登录 → 带上令牌"的样板。这些辅助函数只做"账号确实可用"的断言，业务规则仍由各测试自己验证。
+
+## 常见问题
+
+| 现象 | 原因与处理 |
+| --- | --- |
+| `ModuleNotFoundError: No module named 'app'` | 没激活虚拟环境，或不在项目根目录执行。确认提示符有 `(.venv)`，并 `cd` 到 `fastapi-task-manager/` |
+| `no such table: users` | 跳过了 `alembic upgrade head`，或 `DATABASE_URL` 指向了另一个文件 |
+| `[Errno 10048] address already in use` | 8000 被 Docker 容器占用：先 `docker compose down`，或 `--port 8001` |
+| `ModuleNotFoundError: No module named 'pytest'` | 装的是 `requirements.txt` 而不是 `requirements-dev.txt` |
+| 401 `Not authenticated` | 没带 `Authorization: Bearer <token>`，或 Swagger 里忘了点 Authorize |
+| 401 `Invalid or expired token` | 令牌超过 `ACCESS_TOKEN_EXPIRE_MINUTES`，重新登录即可 |
+| CLI 卡在 `Password:` | 缺 TTY（如 `docker compose exec -T`），改用 `--password` 显式传参 |
+| 启动报 `JWT_SECRET_KEY must be private` | `ENVIRONMENT` 不是 development 且仍在用占位密钥，按提示生成随机值填入 `.env` |
+
 
 ## 在 PyCharm 中运行
 
@@ -181,6 +513,7 @@ docker compose up --build
 ```bash
 docker compose ps
 docker compose exec app alembic current
+docker compose exec app python -m app.cli create-admin --email admin@example.com --password 'change-me-123'
 ```
 
 停止容器但保留数据库卷：
@@ -198,6 +531,15 @@ docker compose down
 | `DEBUG` | `false` | FastAPI 调试模式 |
 | `API_V1_PREFIX` | `/api/v1` | 业务 API 前缀 |
 | `DATABASE_URL` | `sqlite:///./task_manager.db` | SQLAlchemy 数据库 URL |
+| `JWT_SECRET_KEY` | `change-me-in-production` | 令牌签名密钥；非 development 环境必须替换 |
+| `JWT_ALGORITHM` | `HS256` | 签名算法，校验时只接受这一个 |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `60` | Access Token 有效期（分钟） |
+
+生成密钥：
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
 
 Compose 会将容器内数据库地址固定为 `sqlite:////data/task_manager.db`，确保持久化到挂载卷。
 
@@ -205,7 +547,7 @@ Compose 会将容器内数据库地址固定为 `sqlite:////data/task_manager.db
 
 1. ~~数据模型与首次业务迁移~~（已完成）
 2. ~~统一异常处理~~（已完成）
-3. 用户注册、JWT 登录与权限依赖
-4. 任务 CRUD、查询和软删除
-5. 审计日志
+3. ~~用户注册、JWT 登录与权限依赖~~（已完成）
+4. ~~任务 CRUD、查询和软删除~~（已完成）
+5. 审计日志：关键操作留痕，管理员可查询
 6. 核心测试补齐与最终交付整理
