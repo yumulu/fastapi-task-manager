@@ -1,6 +1,6 @@
 # FastAPI Task Manager
 
-一个用于学习后端工程实践的 FastAPI 任务管理系统。当前处于**任务模块阶段**：注册、JWT 登录、`/users/me`、管理员 CLI、任务 CRUD（分页筛选排序、软删除与恢复）均已可用，审计日志接口尚未实现。
+一个用于学习后端工程实践的 FastAPI 任务管理系统。当前处于**审计日志阶段**：注册、JWT 登录、`/users/me`、管理员 CLI、任务 CRUD（分页筛选排序、软删除与恢复）与审计日志查询均已可用。
 
 ## 当前可用能力
 
@@ -16,9 +16,11 @@
 - 任务 CRUD，按状态/优先级/关键字筛选，按创建时间/更新时间/截止时间排序
 - 基于 `deleted_at` 的软删除：回收站视图、恢复、重复删除幂等
 - 归属校验：普通用户只能操作自己的任务，管理员可操作全部
+- 审计日志：注册、登录、任务增删改恢复自动留痕，与业务写入同一事务
+- `GET /audit-logs` 管理员分页查询，可按动作、对象、操作者筛选
 - SQLite 外键约束自动启用
 - 非 root 用户运行的 Docker 镜像与 SQLite 持久化卷
-- 健康检查、错误契约、认证与权限、任务 CRUD 与查询、SQLite 外键、ORM 默认值/关系、迁移升级与回滚测试
+- 健康检查、错误契约、认证与权限、任务 CRUD 与查询、审计写入与回滚、SQLite 外键、ORM 默认值/关系、迁移升级与回滚测试
 
 ## 设计决策
 
@@ -149,6 +151,28 @@ Service 层只抛 `AppError` 及其子类（`NotFoundError`、`ConflictError` �
 
 `get_task_for_user()` 同时完成"存在性 + 可见性"判断，四个写接口和详情接口都复用它，避免某个路由漏写校验。不可见的任务一律 404 而不是 403——403 会告诉探测者"这个 ID 确实存在"。列表接口的 `owner_id` 过滤同样在服务层完成，路由无法遗忘。
 
+### 审计日志与业务写入共享一次 commit
+
+服务层先 `flush()` 拿到主键，再 `record()` 添加日志行，最后一次 `commit()`。`record()` 自己**从不提交**：如果它单独提交，业务写入随后失败就会留下一条"记录了但实际没发生"的日志，审计反而变成误导。
+
+反过来也成立——日志写入失败时业务必须回滚。`test_business_write_is_rolled_back_when_the_log_fails` 用 monkeypatch 让 `record()` 抛异常，断言任务没有被写入。这是"同事务"唯一可观察的证据，否则它只是一句注释。
+
+### 审计日志只追加，且只能由服务写入
+
+没有 `POST /audit-logs`：能创建日志行的客户端也能伪造历史。也没有修改和删除接口，`audit_logs` 表不设 `updated_at`。日志由业务操作作为副作用产生，读接口只有管理员的 `GET`。
+
+### 失败登录不写日志
+
+只记录成功登录。失败尝试如果落库，一来密码爆破脚本可以随意撑大表，二来每条失败记录都暗示"这个邮箱存在还是不存在"，反而成了一个枚举通道。失败登录该进的是 WAF 或限流计数，不是业务审计表。
+
+### 只记录真正发生变化的字段
+
+`PATCH` 会先比较新旧值，只有值确实变化才写入 `{"from": ..., "to": ...}`；重发当前值是 no-op，不产生日志行。重复 `DELETE` 同理——幂等操作不该在审计里留下多条"删除"。
+
+### `entity_id` 必须与 `entity_type` 同时使用
+
+任务 1 和用户 1 同时存在，只按 ID 查询会把两类对象混在一起。路由层强制要求二者成对出现，缺少类型直接返回 400，而不是返回一份含义不明的结果。
+
 ## 接口一览
 
 | 方法与路径 | 权限 | 说明 |
@@ -163,6 +187,7 @@ Service 层只抛 `AppError` 及其子类（`NotFoundError`、`ConflictError` �
 | `PATCH /api/v1/tasks/{id}` | 所有者/管理员 | 部分更新；已删除任务 409；空 body 400 |
 | `DELETE /api/v1/tasks/{id}` | 所有者/管理员 | 软删除；204；重复调用仍 204 |
 | `POST /api/v1/tasks/{id}/restore` | 所有者/管理员 | 恢复；未删除任务 409 |
+| `GET /api/v1/audit-logs` | 仅管理员 | 审计日志分页查询；普通用户 403 |
 
 `/tasks` 列表查询参数：
 
@@ -190,6 +215,32 @@ Service 层只抛 `AppError` 及其子类（`NotFoundError`、`ConflictError` �
 ```
 
 密码长度 8–128。`/auth/login` 使用 `application/x-www-form-urlencoded` 而非 JSON，这是 OAuth2 密码流的规定，也让 Swagger 的 Authorize 按钮开箱可用。
+
+`/audit-logs` 查询参数：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `page` / `size` | `1` / `20` | 同任务列表，`size` 上限 100 |
+| `action` | 不限 | `USER_REGISTERED`、`USER_LOGGED_IN`、`TASK_CREATED`、`TASK_UPDATED`、`TASK_DELETED`、`TASK_RESTORED` |
+| `entity_type` | 不限 | `USER` / `TASK` |
+| `entity_id` | 不限 | 被操作对象 ID，**必须与 `entity_type` 同时提供**，否则 400 |
+| `actor_user_id` | 不限 | 操作者用户 ID |
+
+结果按 `created_at DESC, id DESC` 排序，`id` 兜底保证同一毫秒内写入的多行也有稳定顺序。单条记录形如：
+
+```json
+{
+  "id": 7,
+  "action": "TASK_UPDATED",
+  "entity_type": "TASK",
+  "entity_id": 3,
+  "details": {"changes": {"status": {"from": "todo", "to": "done"}}},
+  "created_at": "2026-11-27T12:30:11.482913",
+  "actor": {"id": 2, "email": "alice@example.com"}
+}
+```
+
+`actor` 为 `null` 表示操作者账号已被删除——外键是 `ON DELETE SET NULL`，让历史记录比用户活得更久。日志本身不记录密码、密码哈希或令牌，`test_details_never_contain_the_password` 会对整个响应体做字符串检查。
 
 ## 错误响应契约
 
@@ -422,15 +473,15 @@ pytest --cov=app --cov-report=term-missing
 2. **不需要手动迁移数据库**。每个测试用 `tmp_path` 下的独立 SQLite 文件，用 `Base.metadata.create_all`
    建结构，跑完即弃，不会污染你的 `task_manager.db`。
 3. **不需要设置环境变量**。`pytest.ini` 里 `pythonpath = .` 解决了导入路径；配置走 `Settings` 默认值。
-4. **当前共 88 项，约 16 秒**。出现一条 `anyio.abc.BlockingPortal` 的 DeprecationWarning，来自 Starlette
+4. **当前共 108 项，约 20 秒**。出现一条 `anyio.abc.BlockingPortal` 的 DeprecationWarning，来自 Starlette
    内部，与本项目代码无关。
 
 ### 怎么读结果
 
 ```text
-tests/api/test_auth.py ...................        [ 39%]
-tests/unit/test_security.py .........             [100%]
-88 passed, 1 warning in 15.78s
+tests/api/test_audit_logs.py ....................        [ 60%]
+tests/unit/test_security.py .....................        [100%]
+108 passed, 1 warning in 19.62s
 ```
 
 失败时会给出三样东西：失败的断言表达式、左侧的实际值和右侧的期望值、以及一段请求/响应上下文。
@@ -446,7 +497,7 @@ pytest -s                                         # 不捕获输出，print 能�
 
 ### 测试覆盖了什么
 
-当前 **88 项**测试，按职责分文件：
+当前 **108 项**测试，按职责分文件：
 
 | 文件 | 覆盖内容 |
 | --- | --- |
@@ -456,6 +507,7 @@ pytest -s                                         # 不捕获输出，print 能�
 | `tests/api/test_tasks.py` | 任务 CRUD、标题 trim、空描述归一为 `null`、`owner_id` 不可伪造、部分更新、空 body 400、`null` 标题 400、软删除幂等、409 与恢复 |
 | `tests/api/test_task_queries.py` | 分页 `total`/`pages`、越界页、筛选、关键字（含 `%`/`_` 字面匹配）、三种视图、排序方向、无期限任务排最后 |
 | `tests/api/test_permissions.py` | 他人任务的四个动词一律 404、列表按归属隔离（回收站视图也一样）、管理员可读改删任意任务 |
+| `tests/api/test_audit_logs.py` | 六类动作各留一条日志、`PATCH` 记录前后值、同值不改不记、重复删除不重复记、拒绝的请求不留日志、日志失败则业务回滚、响应体不含密码、普通用户 403 / 未认证 401、`entity_id` 必须配 `entity_type`、分页与筛选 |
 | `tests/unit/test_security.py` | 哈希非明文、加盐随机、过期/伪造/错误类型令牌被拒 |
 | `tests/unit/test_cli.py` | 管理员 CLI 创建、提升、重复执行 |
 | `tests/unit/test_config.py` | 非 development 环境拒绝默认密钥 |
@@ -549,5 +601,5 @@ Compose 会将容器内数据库地址固定为 `sqlite:////data/task_manager.db
 2. ~~统一异常处理~~（已完成）
 3. ~~用户注册、JWT 登录与权限依赖~~（已完成）
 4. ~~任务 CRUD、查询和软删除~~（已完成）
-5. 审计日志：关键操作留痕，管理员可查询
+5. ~~审计日志：关键操作留痕，管理员可查询~~（已完成）
 6. 核心测试补齐与最终交付整理

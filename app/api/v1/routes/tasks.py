@@ -146,7 +146,9 @@ def update_task(
     """
 
     task = task_service.get_task_for_user(session, task_id, current_user)
-    return task_service.update_task(session, task, payload.changes())
+    return task_service.update_task(
+        session, task, payload.changes(), current_user
+    )
 
 
 @router.delete(
@@ -164,7 +166,7 @@ def delete_task(
     """Soft delete a task. Repeating the call still returns 204."""
 
     task = task_service.get_task_for_user(session, task_id, current_user)
-    task_service.soft_delete_task(session, task)
+    task_service.soft_delete_task(session, task, current_user)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -185,4 +187,4 @@ def restore_task(
     """Move a trashed task back to the active view."""
 
     task = task_service.get_task_for_user(session, task_id, current_user)
-    return task_service.restore_task(session, task)
+    return task_service.restore_task(session, task, current_user)

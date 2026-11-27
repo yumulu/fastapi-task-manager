@@ -15,8 +15,10 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
+from app.models.audit_log import AuditAction, AuditEntityType
 from app.models.user import User, UserRole
 from app.schemas.token import Token
+from app.services import audit_service
 
 
 def normalize_email(email: str) -> str:
@@ -44,7 +46,9 @@ def register_user(session: Session, email: str, password: str) -> User:
     )
     session.add(user)
     try:
-        session.commit()
+        # Flush before staging the audit row: a duplicate email must be rejected
+        # by the unique index *before* anything is written claiming success.
+        session.flush()
     except IntegrityError as exc:
         # Two concurrent registrations can both pass a prior existence check;
         # the unique index is the real guard, so translate its error too.
@@ -52,6 +56,16 @@ def register_user(session: Session, email: str, password: str) -> User:
         raise ConflictError(
             "Email is already registered", details={"field": "email"}
         ) from exc
+
+    audit_service.record(
+        session,
+        action=AuditAction.USER_REGISTERED,
+        entity_type=AuditEntityType.USER,
+        entity_id=user.id,
+        actor_user_id=user.id,
+        details={"email": user.email},
+    )
+    session.commit()
     session.refresh(user)
     return user
 
@@ -68,6 +82,19 @@ def authenticate_user(session: Session, email: str, password: str) -> User:
         raise AuthenticationError(
             "Incorrect email or password", headers=WWW_AUTHENTICATE
         )
+
+    # Successful logins are part of the trail. Failed attempts are deliberately
+    # not written: otherwise a password-guessing script could fill the table with
+    # rows it controls, and each row would leak whether the email exists.
+    audit_service.record(
+        session,
+        action=AuditAction.USER_LOGGED_IN,
+        entity_type=AuditEntityType.USER,
+        entity_id=user.id,
+        actor_user_id=user.id,
+        details={"email": user.email},
+    )
+    session.commit()
     return user
 
 

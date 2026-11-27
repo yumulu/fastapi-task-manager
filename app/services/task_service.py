@@ -17,10 +17,12 @@ from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.models.audit_log import AuditAction, AuditEntityType
 from app.models.common import utc_now
 from app.models.task import Task, TaskPriority, TaskStatus
 from app.models.user import User, UserRole
 from app.schemas.task import SortOrder, TaskCreate, TaskSortField, TaskView
+from app.services import audit_service
 
 # Columns offered as ``?sort=`` values. Whitelisting through a dict means the
 # query parameter can never reach ``order_by`` as raw SQL.
@@ -70,8 +72,25 @@ def get_task_for_user(session: Session, task_id: int, user: User) -> Task:
 
 
 def create_task(session: Session, owner: User, payload: TaskCreate) -> Task:
+    """Create a task and its audit row in a single transaction."""
+
     task = Task(owner_id=owner.id, **payload.model_dump())
     session.add(task)
+    # Flush first: the primary key is assigned here and the audit row needs it.
+    # The commit stays at the end so both rows land together or not at all.
+    session.flush()
+    audit_service.record(
+        session,
+        action=AuditAction.TASK_CREATED,
+        entity_type=AuditEntityType.TASK,
+        entity_id=task.id,
+        actor_user_id=owner.id,
+        details={
+            "title": task.title,
+            "status": task.status,
+            "priority": task.priority,
+        },
+    )
     session.commit()
     session.refresh(task)
     return task
@@ -159,8 +178,10 @@ def list_tasks(
     return items, total
 
 
-def update_task(session: Session, task: Task, changes: dict[str, Any]) -> Task:
-    """Apply a partial update to a task that is still alive."""
+def update_task(
+    session: Session, task: Task, changes: dict[str, Any], actor: User
+) -> Task:
+    """Apply a partial update and log what actually changed."""
 
     if task.deleted_at is not None:
         raise ConflictError(
@@ -181,31 +202,56 @@ def update_task(session: Session, task: Task, changes: dict[str, Any]) -> Task:
             f"{nullified[0]} cannot be null", details={"fields": nullified}
         )
 
+    # Record before/after only for fields whose value really moves. A PATCH that
+    # resends the current value is a no-op and should not clutter the trail.
+    diff: dict[str, dict[str, Any]] = {}
     for field, value in changes.items():
+        previous = getattr(task, field)
+        if previous != value:
+            diff[field] = {"from": previous, "to": value}
         setattr(task, field, value)
+
+    if diff:
+        audit_service.record(
+            session,
+            action=AuditAction.TASK_UPDATED,
+            entity_type=AuditEntityType.TASK,
+            entity_id=task.id,
+            actor_user_id=actor.id,
+            details={"changes": diff},
+        )
 
     session.commit()
     session.refresh(task)
     return task
 
 
-def soft_delete_task(session: Session, task: Task) -> Task:
+def soft_delete_task(session: Session, task: Task, actor: User) -> Task:
     """Mark a task as deleted; calling it twice is a no-op, not a 409.
 
     This keeps ``DELETE`` idempotent for retrying clients. The original
-    ``deleted_at`` is preserved, so a retry does not rewrite the deletion time.
+    ``deleted_at`` is preserved, so a retry does not rewrite the deletion time —
+    and, for the same reason, it does not append a second audit row.
     """
 
     if task.deleted_at is not None:
         return task
 
     task.deleted_at = utc_now()
+    audit_service.record(
+        session,
+        action=AuditAction.TASK_DELETED,
+        entity_type=AuditEntityType.TASK,
+        entity_id=task.id,
+        actor_user_id=actor.id,
+        details={"title": task.title},
+    )
     session.commit()
     session.refresh(task)
     return task
 
 
-def restore_task(session: Session, task: Task) -> Task:
+def restore_task(session: Session, task: Task, actor: User) -> Task:
     """Bring a trashed task back into the active list."""
 
     if task.deleted_at is None:
@@ -214,6 +260,14 @@ def restore_task(session: Session, task: Task) -> Task:
         )
 
     task.deleted_at = None
+    audit_service.record(
+        session,
+        action=AuditAction.TASK_RESTORED,
+        entity_type=AuditEntityType.TASK,
+        entity_id=task.id,
+        actor_user_id=actor.id,
+        details={"title": task.title},
+    )
     session.commit()
     session.refresh(task)
     return task
