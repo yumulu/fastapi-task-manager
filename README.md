@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yumulu/fastapi-task-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/yumulu/fastapi-task-manager/actions/workflows/ci.yml)
 
-任务管理的后端，练手用。目标不是堆功能，而是把权限、软删除、审计、错误契约、迁移、容器化这几件事做完整，并且每处取舍都能说清理由。
+任务管理的后端。重点不在堆功能，而在把权限、软删除、审计、错误契约、迁移、容器化这几件事做完整，每处取舍都有理由。
 
 FastAPI + SQLAlchemy 2.0（同步）+ Pydantic v2 + SQLite + Alembic + JWT + pytest + Docker Compose。
 
